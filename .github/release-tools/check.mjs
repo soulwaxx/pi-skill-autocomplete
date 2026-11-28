@@ -52,8 +52,14 @@ assert.match(ci, /sha256sum --check --ignore-missing/);
 assert.doesNotMatch(ci.split("\n  workflow-validation:")[0], /npm audit/, "audits belong in the single tooling job");
 assert.match(ci, /npm audit --audit-level=high/);
 assert.match(ci, /npm audit --prefix \.github\/release-tools --audit-level=high/);
-assert.equal(pkg.devDependencies["@earendil-works/pi-coding-agent"], "1.5.2");
-assert.equal(pkg.devDependencies["@earendil-works/pi-tui"], "1.5.2");
+// Renovate owns the tested Pi host version; enforce invariants, not a literal version.
+const exactVersion = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/;
+const rootLock = JSON.parse(read("package-lock.json"));
+for (const [name, version] of Object.entries(pkg.devDependencies)) {
+  assert.match(version, exactVersion, `devDependency ${name} must be pinned to an exact version`);
+  assert.equal(rootLock.packages[`node_modules/${name}`]?.version, version, `package-lock.json must lock ${name}@${version}`);
+}
+assert.equal(pkg.devDependencies["@earendil-works/pi-tui"], pkg.devDependencies["@earendil-works/pi-coding-agent"], "Pi host packages must be tested at the same version");
 assert.deepEqual(pkg.peerDependencies, { "@earendil-works/pi-coding-agent": "*", "@earendil-works/pi-tui": "*" });
 assert.match(release, /workflow_dispatch:/);
 assert.match(release, /recovery_tag:/);
