@@ -23,7 +23,7 @@ defaults:
 
 env:
   # renovate: datasource=npm depName=npm
-  NPM_VERSION: '11.21.3'
+  NPM_VERSION: '12.2.3'
 
 jobs:
   verify:
@@ -37,18 +37,18 @@ jobs:
     outputs:
       source_sha: ${{ steps.source.outputs.sha }}
       trusted_sha: ${{ github.sha }}
-      prepared: ${{ steps.prepare.outputs.prepared }}
       prepared_tag: ${{ steps.prepare.outputs.tag }}
       prepared_version: ${{ steps.prepare.outputs.version }}
       prepared_mode: ${{ steps.prepare.outputs.mode }}
       prepared_integrity: ${{ steps.prepare.outputs.integrity }}
+      prepared_artifact_id: ${{ steps.upload.outputs.artifact-id }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }}
           fetch-depth: 0
           persist-credentials: false
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '24'
           check-latest: true
@@ -62,12 +62,12 @@ jobs:
           TRUSTED_SHA: ${{ github.sha }}
           RECOVERY_TAG: ${{ inputs.recovery_tag }}
         run: |
-          node .github/release-tools/release-source.mjs verify "$TRUSTED_SHA"
           if [ "$EVENT_NAME" = workflow_dispatch ]; then
+            # Recovery must still work after the 30-day PR CI evidence has expired.
             [[ "$RECOVERY_TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
-            SHA="$(git rev-parse --verify "${RECOVERY_TAG}^{commit}")"
-            node .github/release-tools/release-source.mjs verify "$SHA"
+            SHA="$(git rev-parse --verify "refs/tags/${RECOVERY_TAG}^{commit}")"
           else
+            node .github/release-tools/release-source.mjs verify "$TRUSTED_SHA"
             SHA="$TRUSTED_SHA"
           fi
           git merge-base --is-ancestor "$SHA" origin/main
@@ -91,7 +91,7 @@ jobs:
           GITHUB_REPOSITORY: ${{ github.repository }}
         run: node .github/release-tools/release.mjs prepare "$SOURCE_SHA" "$RUNNER_TEMP/prepared-release"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: steps.prepare.outputs.prepared == 'true'
+        id: upload
         with:
           name: prepared-release-${{ github.run_attempt }}
           path: ${{ runner.temp }}/prepared-release
@@ -99,7 +99,7 @@ jobs:
           retention-days: 1
 
   publish:
-    if: github.repository == 'soulwaxx/pi-skill-autocomplete' && github.ref == 'refs/heads/main' && needs.verify.outputs.prepared == 'true'
+    if: github.repository == 'soulwaxx/pi-skill-autocomplete' && github.ref == 'refs/heads/main'
     needs: [verify]
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -112,7 +112,7 @@ jobs:
           ref: ${{ needs.verify.outputs.trusted_sha }}
           fetch-depth: 0
           persist-credentials: false
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '24'
           check-latest: true
@@ -121,7 +121,8 @@ jobs:
         run: npm install --global "npm@$NPM_VERSION" --ignore-scripts --no-fund
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: prepared-release-${{ github.run_attempt }}
+          # A publish-only rerun has a new run_attempt; use the artifact verify actually uploaded.
+          artifact-ids: ${{ needs.verify.outputs.prepared_artifact_id }}
           path: ${{ runner.temp }}/prepared-release
       - name: Install locked publishing dependencies
         run: npm ci --prefix .github/release-tools --ignore-scripts --no-fund

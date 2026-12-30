@@ -4,8 +4,8 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
-import { githubEvidence, recordEvidence, validateEvidence, verifySource } from "../.github/release-tools/release-source.mjs";
-import { artifactIntegrity, missingOnlyOn404, publishRelease, selectReleaseVersion, waitForNpm } from "../.github/release-tools/release-coordinator.mjs";
+import { githubEvidence, recordEvidence, validateEvidence, verifyRecovery, verifySource } from "../.github/release-tools/release-source.mjs";
+import { artifactIntegrity, publishRelease, selectReleaseVersion, waitForNpm } from "../.github/release-tools/release-coordinator.mjs";
 import { isolatedPreparationEnv, prepareArtifact } from "../.github/release-tools/prepare-artifact.mjs";
 import { runRelease } from "../.github/release-tools/release.mjs";
 import { createAdapters } from "../.github/release-tools/adapters.mjs";
@@ -55,7 +55,7 @@ try {
   assert.equal(adapterWrites.length, mutationCount, "real adapter normalizes documented null release body and coordinator stays idempotent");
   await remote.createTag("v0.1.0", sha(3));
   await remote.createRelease("v0.1.0", sha(3));
-  assert.deepEqual(adapterWrites.map(({ body }) => body), [{ ref: "refs/tags/v0.1.0", sha: sha(3) }, { tag_name: "v0.1.0", target_commitish: sha(3), name: "v0.1.0", body: "", draft: false, prerelease: false }]);
+  assert.deepEqual(adapterWrites.map(({ body }) => body), [{ ref: "refs/tags/v0.1.0", sha: sha(3) }, { tag_name: "v0.1.0", target_commitish: sha(3), name: "v0.1.0", body: "", draft: false, prerelease: false, make_latest: "legacy" }], "recovering an old release must not take over the latest marker");
   assert.ok(adapterWrites.every(({ token }) => token === "Bearer mock-token"), "GitHub mutations use the workflow token");
   assert.ok(adapterUrls.every((url) => url.startsWith("https://api.github.com/") || url.startsWith("https://registry.npmjs.org/")), "adapter requests remain pinned to the official API origins");
   const tarballCalls = [];
@@ -96,9 +96,9 @@ try {
   const fakeBin = fs.mkdtempSync(path.join(os.tmpdir(), "pi-release-npm-mock-"));
   const fakeNpm = path.join(fakeBin, "npm-mock");
   const logFile = path.join(fakeBin, "calls.jsonl");
-  fs.writeFileSync(fakeNpm, `#!/usr/bin/env node\nconst fs = require("node:fs");\nconst args = process.argv.slice(2);\nif (args[0] === "--version") process.stdout.write("11.21.0\\n");\nelse fs.appendFileSync(process.env.FAKE_NPM_LOG, JSON.stringify({args, npmToken: process.env.NPM_TOKEN, nodeAuth: process.env.NODE_AUTH_TOKEN, oidc: process.env.ACTIONS_ID_TOKEN_REQUEST_TOKEN, bytes: args[0] === "publish" ? fs.readFileSync(args[1]).toString("utf8") : null, userConfig: fs.readFileSync(process.env.NPM_CONFIG_USERCONFIG, "utf8")}) + "\\n");\n`);
+  fs.writeFileSync(fakeNpm, `#!/usr/bin/env node\nconst fs = require("node:fs");\nconst args = process.argv.slice(2);\nif (args[0] === "--version") process.stdout.write((process.env.FAKE_NPM_VERSION ?? "11.21.0") + "\\n");\nelse fs.appendFileSync(process.env.FAKE_NPM_LOG, JSON.stringify({args, npmToken: process.env.NPM_TOKEN, nodeAuth: process.env.NODE_AUTH_TOKEN, oidc: process.env.ACTIONS_ID_TOKEN_REQUEST_TOKEN, bytes: args[0] === "publish" ? fs.readFileSync(args[1]).toString("utf8") : null, userConfig: fs.readFileSync(process.env.NPM_CONFIG_USERCONFIG, "utf8")}) + "\\n");\n`);
   fs.chmodSync(fakeNpm, 0o755);
-  const savedNpmEnv = Object.fromEntries(["NPM_TOKEN", "NODE_AUTH_TOKEN", "ACTIONS_ID_TOKEN_REQUEST_TOKEN", "FAKE_NPM_LOG"].map((key) => [key, process.env[key]]));
+  const savedNpmEnv = Object.fromEntries(["NPM_TOKEN", "NODE_AUTH_TOKEN", "ACTIONS_ID_TOKEN_REQUEST_TOKEN", "FAKE_NPM_LOG", "FAKE_NPM_VERSION"].map((key) => [key, process.env[key]]));
   try {
     process.env.NPM_TOKEN = "must-not-reach-npm";
     process.env.NODE_AUTH_TOKEN = "must-not-reach-npm";
@@ -117,6 +117,12 @@ try {
     assert.equal(calls[0].userConfig, "\n", "npm uses an empty user config rather than ambient credentials");
     assert.deepEqual(calls[1].args, ["dist-tag", "add", "@fixture/pkg@0.1.0", "latest"]);
     assert.equal(calls[1].npmToken, undefined);
+    for (const [version, supported] of [["11.20.9", false], ["11.99.0", true], ["12.0.0", false], ["12.1.0", false], ["12.2.0", true], ["13.0.0", true]]) {
+      process.env.FAKE_NPM_VERSION = version;
+      const promote = () => cliAdapters.promoteLatest("@fixture/pkg", "0.1.0");
+      if (supported) await promote();
+      else await assert.rejects(promote, /is required for trusted publishing/, version);
+    }
   } finally {
     fs.rmSync(fakeBin, { recursive: true, force: true });
     for (const [key, value] of Object.entries(savedNpmEnv)) if (value === undefined) delete process.env[key]; else process.env[key] = value;
@@ -200,9 +206,28 @@ for (const attempt of [{ ...run, run_started_at: "2025-12-01T00:00:00.000Z" }, {
 await assert.rejects(() => verifySource({ repository: "fixture/project", sha: sha(3), git, api: async () => { throw Object.assign(new Error("forbidden"), { status: 403 }); }, evidence: async () => proof, now: fixedNow }), /forbidden/);
 await assert.rejects(() => verifySource({ repository: "fixture/project", sha: sha(3), git, api: async (route) => route.includes("/git/commits/") ? { sha: sha(4), tree: { sha: sha(6) }, parents: [{ sha: sha(2) }, { sha: sha(1) }] } : api(route), evidence: async () => proof, now: fixedNow }));
 
+// Recovery uses durable identity: no CI artifact and no freshness window, but never a bare tag.
+const releaseRun = { id: 70, repository: { full_name: "fixture/project" }, path: ".github/workflows/release.yml", event: "push", head_branch: "main", head_sha: sha(3) };
+const verifyJobResult = { name: "verify", head_sha: sha(3), status: "completed", conclusion: "success" };
+const recoveryApi = ({ prs = [pr], runs = [releaseRun], jobs = [verifyJobResult] } = {}) => async (route) => {
+  if (route.includes("/pulls?")) return prs;
+  if (route.includes("/workflows/release.yml/runs?")) return { workflow_runs: runs };
+  if (route.includes("/runs/70/jobs?")) return { jobs };
+  throw Error(`unexpected route ${route}`);
+};
+const recover = (published, responses, gitRead = git) => verifyRecovery({ repository: "fixture/project", sha: sha(3), published, git: gitRead, api: recoveryApi(responses) });
+await recover(true, { runs: [] });
+await recover(false);
+await assert.rejects(() => recover(true, { prs: [] }), /exactly one merged PR/);
+await assert.rejects(() => recover(true, { prs: [{ ...pr, merge_commit_sha: sha(8) }] }), /exactly one merged PR/);
+await assert.rejects(() => recover(true, {}, (...args) => args[0] === "show" && args[2] === "--format=%P" ? `${sha(2)} ${sha(8)}` : git(...args)), /squash/);
+for (const responses of [{ runs: [] }, { runs: [{ ...releaseRun, event: "workflow_dispatch" }] }, { runs: [{ ...releaseRun, repository: { full_name: "attacker/project" } }] }, { jobs: [{ ...verifyJobResult, conclusion: "failure" }] }, { jobs: [{ ...verifyJobResult, name: "publish" }] }]) {
+  await assert.rejects(() => recover(false, responses), /no retained push release run/);
+}
+
 // Version selection uses the Conventional Commits parser, including footers.
-assert.deepEqual(selectReleaseVersion({ tags: [], commits: ["feat: initial feature"] }), { version: "0.1.0", tag: "v0.1.0", bootstrap: true, previous: null });
-assert.deepEqual(selectReleaseVersion({ tags: [], commits: ["fix!: initial contract"] }), { version: "0.1.0", tag: "v0.1.0", bootstrap: true, previous: null });
+assert.deepEqual(selectReleaseVersion({ tags: [], commits: ["feat: initial feature"] }), { version: "0.1.0", tag: "v0.1.0" });
+assert.deepEqual(selectReleaseVersion({ tags: [], commits: ["fix!: initial contract"] }), { version: "0.1.0", tag: "v0.1.0" });
 assert.throws(() => selectReleaseVersion({ tags: [], commits: [] }), /requires relevant/);
 assert.throws(() => selectReleaseVersion({ tags: [], commits: ["malformed bootstrap commit"] }));
 assert.equal(selectReleaseVersion({ tags: ["v0.1.0"], commits: ["feat(ui): add panel"] }).version, "0.2.0");
@@ -211,6 +236,13 @@ assert.equal(selectReleaseVersion({ tags: ["v0.1.0"], commits: ["ci: align autom
 assert.equal(selectReleaseVersion({ tags: ["v0.1.0"], commits: ["feat: add API\n\nBREAKING CHANGE: callers must migrate"] }).version, "1.0.0");
 assert.equal(selectReleaseVersion({ tags: ["v0.1.0"], commits: ["fix: change API\n\nBREAKING-CHANGE: callers must migrate"] }).version, "1.0.0");
 assert.equal(selectReleaseVersion({ tags: ["v0.4.0"], commits: ["fix!: change contract"] }).version, "1.0.0");
+assert.equal(selectReleaseVersion({ tags: ["v0.1.0"], commits: ["fix: change API\r\n\r\nBREAKING CHANGE: callers must migrate"] }).version, "1.0.0");
+for (const footer of ["BREAKING CHANGE:\nremoved syntax", "BREAKING-CHANGE:\r\nremoved syntax", "BREAKING CHANGE:"]) {
+  assert.equal(selectReleaseVersion({ tags: ["v0.1.0"], commits: [`fix: change API\n\n${footer}`] }).version, "1.0.0", JSON.stringify(footer));
+}
+for (const prose of ["breaking change in an upstream tool is handled", "BREAKING CHANGE none", "Breaking change: none", "- BREAKING CHANGE: quoted from a changelog", "> BREAKING CHANGE: quoted", "No BREAKING CHANGE: here"]) {
+  assert.equal(selectReleaseVersion({ tags: ["v0.1.0"], commits: [`fix: patch\n\n${prose}`] }).version, "0.1.1", `prose must not select a major release: ${prose}`);
+}
 assert.equal(selectReleaseVersion({ tags: ["v0.1.0"], commits: ["chore: adjust build", "feat: add capability"] }).version, "0.2.0");
 assert.equal(selectReleaseVersion({ tags: ["v0.1.0"], commits: ["docs: update usage"] }).version, "0.1.1");
 assert.equal(selectReleaseVersion({ tags: ["v0.1.0"], commits: ["chore: update release process"] }).version, "0.1.1");
@@ -316,11 +348,7 @@ forbiddenCalls.api.validateSource = async () => { throw new Error("source invali
 await assert.rejects(() => publishRelease({ source, artifact, packageName: "@fixture/pkg" }, forbiddenCalls.api));
 assert.deepEqual(forbiddenCalls.writes, []);
 
-// Only exact 404 is absence; auth/network failures abort before writes.
-assert.equal(await missingOnlyOn404(async () => { throw Object.assign(new Error("not found"), { status: 404 }); }), null);
-assert.equal(await missingOnlyOn404(async () => { throw Object.assign(new Error("not found"), { code: "E404" }); }), null);
-await assert.rejects(() => missingOnlyOn404(async () => { throw Object.assign(new Error("forbidden"), { status: 403 }); }));
-await assert.rejects(() => missingOnlyOn404(async () => { throw new Error("network timeout"); }));
+// Auth/network/malformed read failures abort before writes.
 for (const error of [Object.assign(new Error("403 forbidden"), { status: 403 }), new Error("network timeout"), new Error("malformed registry response")]) {
   const adapter = makeAdapters();
   adapter.api.readNpm = async () => { throw error; };
@@ -353,6 +381,37 @@ authAfterPublish.api.readNpm = async () => {
 await assert.rejects(() => publishRelease({ source, artifact, packageName: "@fixture/pkg" }, authAfterPublish.api, { attempts: 5, delayMs: 0, sleep: async () => {} }));
 assert.deepEqual(authAfterPublish.writes, ["tag:v0.1.0", "npm:pi-release-candidate"], "auth error after publish halts later GitHub/latest writes");
 assert.equal(authReadCount, 2, "auth error during visibility check is not retried");
+
+// Main may advance once publication has started; the real adapter only rejects a rewrite.
+const originalFetch = globalThis.fetch;
+const advanceRepo = fs.mkdtempSync(path.join(os.tmpdir(), "pi-release-advance-"));
+try {
+  const gitAdvance = (...args) => execFileSync("git", args, { cwd: advanceRepo, encoding: "utf8" }).trim();
+  gitAdvance("init", "-q");
+  const trusted = gitAdvance("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit-tree", gitAdvance("write-tree"), "-m", "feat: trusted");
+  gitAdvance("update-ref", "refs/remotes/origin/main", trusted);
+  let remoteMain = trusted;
+  let compareStatus = "ahead";
+  globalThis.fetch = async (url) => String(url).includes("/compare/")
+    ? Response.json({ status: compareStatus })
+    : Response.json({ object: { sha: remoteMain } });
+  const real = await createAdapters({ repository: "fixture/project", token: "mock-token", trustedSha: trusted, cwd: advanceRepo });
+  const identity = { sha: trusted, version: "0.1.0", tag: "v0.1.0" };
+  await real.validateSource(identity);
+  remoteMain = sha(8);
+  await assert.rejects(() => real.validateSource(identity), /moved after trusted-source verification/);
+  await real.validateSource(identity, { started: true });
+  compareStatus = "diverged";
+  await assert.rejects(() => real.validateSource(identity, { started: true }), /rewritten/);
+} finally {
+  globalThis.fetch = originalFetch;
+  fs.rmSync(advanceRepo, { recursive: true, force: true });
+}
+const advancing = makeAdapters();
+const startedFlags = [];
+advancing.api.validateSource = async (_identity, { started }) => { if (started !== undefined) startedFlags.push(started); };
+await publishRelease({ source, artifact, packageName: "@fixture/pkg" }, advancing.api);
+assert.deepEqual(startedFlags, [false, true, true, true], "only the first immutable write requires current main");
 
 // Recovery of an old version uses non-latest staging and cannot regress latest.
 const olderSource = { sha: sha(9), version: "0.8.0", tag: "v0.8.0" };
@@ -495,7 +554,11 @@ try {
     createRelease: async (tag, tagSha) => { releaseWrites.push(`release:${tag}`); releaseState.release = { tag_name: tag, name: tag, body: "", targetSha: tagSha, draft: false, prerelease: false, assets: [] }; },
     promoteLatest: async (_name, version) => { releaseWrites.push(`latest:${version}`); releaseState.distTags.latest = version; },
   };
-  const firstRun = await runRelease({ root: fixture, trustedRoot: thisRepo, sourceSha: fixtureSha, repository: "fixture/project", adapters: releaseAdapters, workRoot: path.join(work, "entrypoint-stage") });
+  const release = async (options) => {
+    const prepared = await runRelease(options);
+    return publishRelease({ source: prepared.source, artifact: prepared.artifact, packageName: "@soulwaxx/pi-skill-autocomplete" }, options.adapters, { mode: prepared.mode });
+  };
+  const firstRun = await release({ root: fixture, trustedRoot: thisRepo, sourceSha: fixtureSha, repository: "fixture/project", adapters: releaseAdapters, workRoot: path.join(work, "entrypoint-stage") });
   assert.equal(firstRun.version, "0.1.0", "first verified merge enters the dedicated 0.1.0 bootstrap path");
   assert.deepEqual(releaseWrites, ["tag:v0.1.0", "npm:pi-release-candidate", "release:v0.1.0", "latest:0.1.0"]);
   gitRun(["tag", "v0.1.0", fixtureSha]);
@@ -505,7 +568,7 @@ try {
   assert.notDeepEqual(gzipDifferent, originalTarball);
   releaseState.tarballBytes = gzipDifferent;
   releaseState.npm.dist.integrity = artifactIntegrity(gzipDifferent);
-  const retry = await runRelease({ root: fixture, trustedRoot: thisRepo, sourceSha: fixtureSha, repository: "fixture/project", adapters: releaseAdapters, workRoot: path.join(work, "entrypoint-retry") });
+  const retry = await release({ root: fixture, trustedRoot: thisRepo, sourceSha: fixtureSha, repository: "fixture/project", adapters: releaseAdapters, workRoot: path.join(work, "entrypoint-retry") });
   assert.deepEqual(releaseState.tarballBytes, gzipDifferent, "recovery used the registry's gzip-different original tarball bytes");
   await assert.rejects(() => runRelease({ root: fixture, trustedRoot: thisRepo, sourceSha: fixtureSha, repository: "fixture/project", adapters: { ...releaseAdapters, readNpm: async () => ({ ...releaseState.npm, dist: { ...releaseState.npm.dist, integrity: artifactIntegrity(originalTarball) } }) }, workRoot: path.join(work, "entrypoint-bad-sri") }), /does not match recorded SHA-512 SRI/);
   assert.deepEqual(releaseWrites, writesBeforeRecovery, "bad registry SRI is rejected before remote mutation");
@@ -540,8 +603,42 @@ try {
   gitRun(["add", "next.txt"]);
   gitRun(["commit", "-qm", "feat: next release fixture"]);
   const nextSha = gitRun(["rev-parse", "HEAD"]).trim();
+  // Manual recovery: only verified source, and no modern behavior tests for historic bytes.
+  const strictRoot = path.join(work, "strict-trusted");
+  fs.mkdirSync(path.join(strictRoot, "tests"), { recursive: true });
+  for (const name of [".github", "node_modules"]) fs.symlinkSync(path.join(thisRepo, name), path.join(strictRoot, name), "dir");
+  fs.writeFileSync(path.join(strictRoot, "tests/run-tests.mjs"), 'throw new Error("modern behavior tests ran");\n');
+  gitRun(["update-ref", "refs/remotes/origin/main", nextSha]);
+  const sourceApi = ({ runs = true, verify = "success" } = {}) => async (route) => {
+    if (route.includes("/commits/")) return [{ merged_at: "2026-01-01", merge_commit_sha: nextSha, base: { ref: "main", repo: { full_name: "fixture/project" } }, head: { sha: nextSha } }];
+    if (route.includes("/workflows/release.yml/runs")) return { workflow_runs: runs ? [{ id: 1, repository: { full_name: "fixture/project" }, path: ".github/workflows/release.yml", event: "push", head_branch: "main", head_sha: nextSha }] : [] };
+    return { jobs: [{ name: "verify", head_sha: nextSha, status: "completed", conclusion: verify }] };
+  };
+  let attempt = 0;
+  const atNext = (options) => runRelease({ root: fixture, trustedRoot: strictRoot, sourceSha: nextSha, repository: "fixture/project", adapters: releaseAdapters, workRoot: path.join(work, `next-${attempt++}`), ...options });
+  gitRun(["tag", "v0.3.0", nextSha]);
+  await assert.rejects(() => atNext({ recoveryTag: "v0.3.0", sourceApi: sourceApi() }), /does not match the version selected from release history/);
+  gitRun(["tag", "-d", "v0.3.0"]);
+  gitRun(["tag", "v0.2.0", nextSha]);
+  for (const evidence of [{ runs: false }, { verify: "failure" }]) {
+    await assert.rejects(() => atNext({ recoveryTag: "v0.2.0", sourceApi: sourceApi(evidence) }), /no retained push release run verified/);
+  }
+  const recovered = await atNext({ recoveryTag: "v0.2.0", sourceApi: sourceApi() });
+  assert.equal(recovered.mode, "recovery");
+  assert.deepEqual(recovered.source, { sha: nextSha, version: "0.2.0", tag: "v0.2.0" });
+  const publishedAdapters = {
+    ...releaseAdapters,
+    readNpm: async () => ({ name: "@soulwaxx/pi-skill-autocomplete", version: "0.2.0", gitHead: nextSha, dist: { integrity: recovered.artifact.integrity, tarball: "https://registry.npmjs.org/@soulwaxx/pi-skill-autocomplete/-/pkg.tgz" } }),
+    readNpmTarball: async () => recovered.artifact.bytes,
+  };
+  const republished = await atNext({ recoveryTag: "v0.2.0", adapters: publishedAdapters, sourceApi: sourceApi({ runs: false }) });
+  assert.deepEqual(republished.artifact.bytes, recovered.artifact.bytes, "published recovery needs no release run and keeps the registry bytes");
+  await assert.rejects(() => atNext({ sourceApi: sourceApi() }), /modern behavior tests ran/, "a push rerun of a tagged commit still tests the package");
+  gitRun(["tag", "-d", "v0.2.0"]);
+  await assert.rejects(() => atNext({}), /modern behavior tests ran/, "fresh pushes test the actual package");
+
   const incompletePrevious = { ...releaseAdapters, readNpm: async () => null };
-  await assert.rejects(() => runRelease({ root: fixture, trustedRoot: thisRepo, sourceSha: nextSha, repository: "fixture/project", adapters: incompletePrevious, prepareOnly: true }), /previous stable release v0.1.0 is incomplete/);
+  await assert.rejects(() => runRelease({ root: fixture, trustedRoot: thisRepo, sourceSha: nextSha, repository: "fixture/project", adapters: incompletePrevious }), /previous stable release v0.1.0 is incomplete/);
   assert.deepEqual(releaseWrites, writesBeforeRecovery, "incomplete earlier stable releases stop before any write or next-version preparation");
 } finally {
   fs.rmSync(work, { recursive: true, force: true });

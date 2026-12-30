@@ -45,7 +45,7 @@ function committedFile(sourceRoot, sourceSha, file, env) {
   return run("git", ["show", `${sourceSha}:${file}`], { cwd: sourceRoot, env, encoding: "buffer" });
 }
 
-export function prepareArtifact({ sourceRoot, repoRoot, trustedRoot, sourceSha, version, retainedTarballBytes, expectedIntegrity, workRoot = fs.mkdtempSync(path.join(os.tmpdir(), "pi-release-stage-")) }) {
+export function prepareArtifact({ sourceRoot, repoRoot, trustedRoot, sourceSha, version, retainedTarballBytes, expectedIntegrity, verifiedSource = false, workRoot = fs.mkdtempSync(path.join(os.tmpdir(), "pi-release-stage-")) }) {
   sourceRoot ??= repoRoot;
   trustedRoot ??= repoRoot ?? sourceRoot;
   assert.match(sourceSha, /^[0-9a-f]{40}$/);
@@ -74,6 +74,9 @@ export function prepareArtifact({ sourceRoot, repoRoot, trustedRoot, sourceSha, 
 
   const tarball = path.join(workRoot, "release.tgz");
   let bytes;
+  // SRI-bound published bytes and historic tags whose exact commit already passed verify were tested at
+  // release time; today's runtime tests must not gate recovering them.
+  let verified = verifiedSource || Boolean(retainedTarballBytes && expectedIntegrity);
   if (retainedTarballBytes) {
     assert.ok(Buffer.isBuffer(retainedTarballBytes) && retainedTarballBytes.length > 0);
     bytes = retainedTarballBytes;
@@ -81,8 +84,10 @@ export function prepareArtifact({ sourceRoot, repoRoot, trustedRoot, sourceSha, 
     // Keep the immutable original five-file fixture for initial-version compatibility.
     bytes = Buffer.from(fs.readFileSync(path.join(trustedRoot, "tests/fixtures/initial-release.tgz.base64"), "utf8").trim(), "base64");
     assert.equal(artifactIntegrity(bytes), "sha512-97vyneSMTuZDxoA+qk95EVQv7ymKovscvO/UoKJwDrGfY1kf+Qc1Wo8yhrUI75N46ejrvX1+o3RNmPF82ouFzw==", "retained initial artifact identity changed");
+    verified = true;
   } else {
-    const pack = JSON.parse(run("npm", ["pack", "--json", "--ignore-scripts", "--offline", "--pack-destination", workRoot], { cwd: stage, env }))[0];
+    // npm 11 prints an array; npm 12 prints an object keyed by package name.
+    const [pack] = Object.values(JSON.parse(run("npm", ["pack", "--json", "--ignore-scripts", "--offline", "--pack-destination", workRoot], { cwd: stage, env })));
     assert.equal(pack.name, manifest.name);
     assert.equal(pack.version, version);
     assert.deepEqual(pack.files.map(({ path: file }) => file).sort(), packedFiles, "prepared tarball violates the runtime allowlist");
@@ -107,14 +112,15 @@ export function prepareArtifact({ sourceRoot, repoRoot, trustedRoot, sourceSha, 
   assert.equal(packedManifest.version, version);
   assert.equal(packedManifest.gitHead, sourceSha, "packed manifest lacks exact verified gitHead");
   assert.equal(packedManifest.name, manifest.name);
+  const prepared = { version, sourceSha, integrity: artifactIntegrity(bytes), bytes, filename: "release.tgz", workRoot };
+  if (verified) return prepared;
 
   const hostRoot = path.join(unpacked, "node_modules", "@earendil-works");
   fs.mkdirSync(hostRoot, { recursive: true });
   for (const name of ["pi-coding-agent", "pi-tui"]) {
     fs.symlinkSync(path.join(trustedRoot, "node_modules", "@earendil-works", name), path.join(hostRoot, name), "dir");
   }
-  const testEnv = isolatedPreparationEnv(workRoot);
-  run(process.execPath, [path.join(trustedRoot, "tests/run-tests.mjs"), unpacked], { cwd: stage, env: testEnv });
-  run(process.execPath, [path.join(trustedRoot, "tests/row5-feasibility.mjs"), unpacked], { cwd: stage, env: testEnv });
-  return { version, sourceSha, integrity: artifactIntegrity(bytes), bytes, filename: "release.tgz", workRoot };
+  run(process.execPath, [path.join(trustedRoot, "tests/run-tests.mjs"), unpacked], { cwd: stage, env });
+  run(process.execPath, [path.join(trustedRoot, "tests/row5-feasibility.mjs"), unpacked], { cwd: stage, env });
+  return prepared;
 }

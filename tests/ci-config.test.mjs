@@ -20,8 +20,8 @@ try {
   const ciPath = path.join(fixture, ".github/workflows/test.yml");
   const releasePath = path.join(fixture, ".github/workflows/release.yml");
   const ci = fs.readFileSync(ciPath, "utf8"), release = fs.readFileSync(releasePath, "utf8");
-  fs.writeFileSync(ciPath, ci.replace(/NPM_VERSION: '[^']+'/, "NPM_VERSION: '11.99.0'").replace(/ACTIONLINT_VERSION: v\d+\.\d+\.\d+/, "ACTIONLINT_VERSION: v1.99.0"));
-  fs.writeFileSync(releasePath, release.replace(/NPM_VERSION: '[^']+'/, "NPM_VERSION: '11.99.0'").replace(/actions\/download-artifact@[0-9a-f]{40}/, `actions/download-artifact@${"a".repeat(40)}`));
+  fs.writeFileSync(ciPath, ci.replace(/NPM_VERSION: '[^']+'/, "NPM_VERSION: '12.99.0'").replace(/ACTIONLINT_VERSION: v\d+\.\d+\.\d+/, "ACTIONLINT_VERSION: v1.99.0"));
+  fs.writeFileSync(releasePath, release.replace(/NPM_VERSION: '[^']+'/, "NPM_VERSION: '12.99.0'").replace(/actions\/download-artifact@[0-9a-f]{40}/, `actions/download-artifact@${"a".repeat(40)}`));
   const upgraded = check();
   assert.equal(upgraded.status, 0, upgraded.stderr);
   fs.writeFileSync(ciPath, ci);
@@ -68,6 +68,20 @@ try {
   rejects(".github/workflows/test.yml", (text) => text.replace("npm audit --audit-level=high", "npm audit --audit-level=critical"), /AssertionError/);
   rejects(".github/workflows/release.yml", (text) => text.replace("npm audit --audit-level=high", "npm audit --audit-level=critical"), /AssertionError/);
   rejects(".github/workflows/release.yml", (text) => text.replace(/NPM_VERSION: '[^']+'/, "NPM_VERSION: '11.98.0'"), /same npm CLI/);
+  // 12.0.x/12.1.x cannot manage dist-tags through trusted publishing; change both pins so the version guard is reached.
+  fs.writeFileSync(releasePath, release.replace(/NPM_VERSION: '[^']+'/, "NPM_VERSION: '12.1.0'"));
+  rejects(".github/workflows/test.yml", (text) => text.replace(/NPM_VERSION: '[^']+'/, "NPM_VERSION: '12.1.0'"), /trusted-publishing dist-tags/);
+  fs.writeFileSync(releasePath, release);
+  const dispatch = 'if [ "$EVENT_NAME" = workflow_dispatch ]; then\n';
+  rejects(".github/workflows/release.yml", (text) => text.replace(dispatch, `${dispatch}            node .github/release-tools/release-source.mjs verify "$TRUSTED_SHA"\n`), /must not require fresh CI evidence/);
+  rejects(".github/workflows/release.yml", (text) => text.replace('release-source.mjs verify "$TRUSTED_SHA"', "release-source.mjs skipped"), /must verify PR CI evidence/);
+  rejects(".github/workflows/release.yml", (text) => text.replace(`refs/tags/\${RECOVERY_TAG}`, `\${RECOVERY_TAG}`), /from the existing tag/);
+  rejects(".github/workflows/release.yml", (text) => text.replace('git merge-base --is-ancestor "$SHA" origin/main', "true"), /must be on main/);
+  rejects(".github/workflows/release.yml", (text) => text.replace("required: true", "required: false"), /must stay required/);
+  rejects(".github/workflows/release.yml", (text) => text.replace(`artifact-ids: \${{ needs.verify.outputs.prepared_artifact_id }}`, `name: prepared-release-\${{ github.run_attempt }}`), /failed-job reruns/);
+  rejects(".github/workflows/release.yml", (text) => text.replace("    needs: [verify]\n", ""), /gated on a successful verify job/);
+  rejects(".github/workflows/release.yml", (text) => text.replace("    needs: [verify]\n", "    needs: [verify]\n    # always()\n"), /default success gate/);
+  rejects(".github/renovate.json", (text) => text.replace('"behind-base-branch"', '"conflicted"'), /up-to-date branches/);
   rejects(".github/workflows/renovate.yml", (text) => text.replace(/renovatebot\/github-action@[0-9a-f]{40}/, "renovatebot/github-action@main"), /must pin action digests/);
   rejects(".github/renovate.json", (text) => text.replace('"github-actions",', ''), /AssertionError/);
   rejects(".github/renovate.json", (text) => text.replace('"matchStrings": [', '"matchStrings": ["never-match",'), /must discover every inline CI tool pin/);

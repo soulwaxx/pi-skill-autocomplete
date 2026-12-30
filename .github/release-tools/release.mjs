@@ -6,7 +6,8 @@ import { pathToFileURL } from "node:url";
 import semver from "semver";
 import { createAdapters } from "./adapters.mjs";
 import { prepareArtifact } from "./prepare-artifact.mjs";
-import { latestStableTag, publishRelease, selectReleaseVersion } from "./release-coordinator.mjs";
+import { latestStableTag, selectReleaseVersion } from "./release-coordinator.mjs";
+import { githubApi, verifyRecovery } from "./release-source.mjs";
 
 const tagPattern = /^v(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)$/;
 const shaPattern = /^[0-9a-f]{40}$/;
@@ -60,41 +61,46 @@ function reachableStableTags(cwd, sourceSha) {
   return reachable;
 }
 
-export async function runRelease({ root = process.cwd(), trustedRoot = root, sourceSha, recoveryTag = null, repository, adapters, workRoot, prepareOnly = false } = {}) {
+export async function runRelease({ root = process.cwd(), trustedRoot = root, sourceSha, recoveryTag = null, repository, adapters, sourceApi = githubApi, workRoot } = {}) {
   assert.match(sourceSha ?? "", shaPattern, "source SHA must be canonical");
   assert.equal(git(root, "rev-parse", `${sourceSha}^{commit}`), sourceSha, "source is not an exact commit");
   const refs = reachableStableTags(root, sourceSha);
   const api = adapters ?? await createAdapters({ repository, cwd: root });
   let release, mode = "release";
   const sameSource = refs.find(({ sha }) => sha === sourceSha);
+  const previousVersion = latestStableTag(refs.filter(({ sha }) => sha !== sourceSha).map(({ tag }) => tag));
+  const previous = previousVersion === null ? null : `v${previousVersion}`;
+  const selectVersion = () => {
+    const history = previous ? git(root, "log", "--format=%B%x00", `${previous}..${sourceSha}`).split("\0").map((s) => s.trim()).filter(Boolean) : [git(root, "show", "-s", "--format=%B", sourceSha)];
+    return selectReleaseVersion({ tags: previous ? [previous] : [], commits: history });
+  };
   if (recoveryTag !== null) {
     assert.match(recoveryTag, tagPattern, "recovery tag must be a canonical stable tag");
     const existing = refs.find(({ tag }) => tag === recoveryTag);
     assert.ok(existing, "recovery requires a reachable existing stable tag");
     assert.equal(existing.sha, sourceSha, "recovery source must match the immutable tag commit");
-    release = { version: recoveryTag.slice(1), tag: recoveryTag, bootstrap: false, previous: null };
+    release = { version: recoveryTag.slice(1), tag: recoveryTag };
     mode = "recovery";
   } else if (sameSource) {
-    release = { version: sameSource.tag.slice(1), tag: sameSource.tag, bootstrap: false, previous: null };
+    release = { version: sameSource.tag.slice(1), tag: sameSource.tag };
     mode = "recovery";
   } else {
-    const previousVersion = latestStableTag(refs.map(({ tag }) => tag));
-    const previous = previousVersion === null ? null : `v${previousVersion}`;
-    const history = previous ? git(root, "log", "--format=%B%x00", `${previous}..${sourceSha}`).split("\0").map((s) => s.trim()).filter(Boolean) : [git(root, "show", "-s", "--format=%B", sourceSha)];
-    release = selectReleaseVersion({ tags: previous ? [previous] : [], commits: history });
-    if (release === null) return { skipped: true, reason: "no releasable commits since latest stable tag" };
+    release = selectVersion();
   }
   assert.ok(semver.valid(release.version) && !semver.prerelease(release.version));
-  if (recoveryTag === null && !sameSource) {
-    const previousVersion = latestStableTag(refs.map(({ tag }) => tag));
-    if (previousVersion) await assertPreviousReleaseComplete(`v${previousVersion}`, root, api);
-  }
+  if (mode === "release" && previous) await assertPreviousReleaseComplete(previous, root, api);
   await api.validateSource({ sha: sourceSha, version: release.version, tag: release.tag }, { mode });
   let retainedTarballBytes;
   let expectedIntegrity;
+  let verifiedSource = false;
   if (mode === "recovery") {
     const npm = await api.readNpm("@soulwaxx/pi-skill-autocomplete", release.version);
-    if (npm !== null) {
+    if (recoveryTag !== null) await verifyRecovery({ repository, sha: sourceSha, published: npm !== null, git: (...args) => git(root, ...args), api: sourceApi });
+    if (npm === null) {
+      assert.equal(release.tag, selectVersion().tag, "unpublished tag does not match the version selected from release history");
+      // verifyRecovery above required this commit's successful verify job; pushes are still tested.
+      verifiedSource = recoveryTag !== null;
+    } else {
       assert.equal(npm.name, "@soulwaxx/pi-skill-autocomplete");
       assert.equal(npm.version, release.version);
       assert.equal(npm.gitHead, sourceSha);
@@ -104,10 +110,8 @@ export async function runRelease({ root = process.cwd(), trustedRoot = root, sou
       retainedTarballBytes = await api.readNpmTarball(npm.dist?.tarball);
     }
   }
-  const artifact = prepareArtifact({ sourceRoot: root, trustedRoot, sourceSha, version: release.version, ...(retainedTarballBytes ? { retainedTarballBytes, expectedIntegrity } : {}), ...(workRoot ? { workRoot } : {}) });
-  const source = { sha: sourceSha, version: release.version, tag: release.tag };
-  if (prepareOnly) return { source, mode, artifact };
-  return publishRelease({ source, artifact, packageName: "@soulwaxx/pi-skill-autocomplete" }, api, { mode });
+  const artifact = prepareArtifact({ sourceRoot: root, trustedRoot, sourceSha, version: release.version, verifiedSource, ...(retainedTarballBytes ? { retainedTarballBytes, expectedIntegrity } : {}), ...(workRoot ? { workRoot } : {}) });
+  return { source: { sha: sourceSha, version: release.version, tag: release.tag }, mode, artifact };
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
@@ -115,15 +119,10 @@ if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.ar
   assert.equal(command, "prepare", "usage: node .github/release-tools/release.mjs prepare <source-sha> <output-directory>");
   assert.ok(outputDirectory, "prepared release output directory is required");
   const root = process.cwd();
-  const result = await runRelease({ root, trustedRoot: root, sourceSha: value, recoveryTag: process.env.RECOVERY_TAG || null, repository: process.env.GITHUB_REPOSITORY, prepareOnly: true });
-  if (result.skipped) {
-    if (process.env.GITHUB_OUTPUT) fs.appendFileSync(process.env.GITHUB_OUTPUT, "prepared=false\n");
-    console.log(JSON.stringify(result));
-  } else {
-    fs.mkdirSync(outputDirectory, { recursive: true });
-    fs.writeFileSync(path.join(outputDirectory, "release.tgz"), result.artifact.bytes, { flag: "wx", mode: 0o600 });
-    fs.writeFileSync(path.join(outputDirectory, "release.json"), `${JSON.stringify({ source: result.source, mode: result.mode, integrity: result.artifact.integrity })}\n`, { flag: "wx", mode: 0o600 });
-    if (process.env.GITHUB_OUTPUT) fs.appendFileSync(process.env.GITHUB_OUTPUT, `prepared=true\ntag=${result.source.tag}\nversion=${result.source.version}\nmode=${result.mode}\nintegrity=${result.artifact.integrity}\n`);
-    console.log(JSON.stringify({ prepared: true, version: result.source.version, tag: result.source.tag, sourceSha: result.source.sha, mode: result.mode, integrity: result.artifact.integrity }));
-  }
+  const result = await runRelease({ root, trustedRoot: root, sourceSha: value, recoveryTag: process.env.RECOVERY_TAG || null, repository: process.env.GITHUB_REPOSITORY });
+  fs.mkdirSync(outputDirectory, { recursive: true });
+  fs.writeFileSync(path.join(outputDirectory, "release.tgz"), result.artifact.bytes, { flag: "wx", mode: 0o600 });
+  fs.writeFileSync(path.join(outputDirectory, "release.json"), `${JSON.stringify({ source: result.source, mode: result.mode, integrity: result.artifact.integrity })}\n`, { flag: "wx", mode: 0o600 });
+  if (process.env.GITHUB_OUTPUT) fs.appendFileSync(process.env.GITHUB_OUTPUT, `tag=${result.source.tag}\nversion=${result.source.version}\nmode=${result.mode}\nintegrity=${result.artifact.integrity}\n`);
+  console.log(JSON.stringify({ version: result.source.version, tag: result.source.tag, sourceSha: result.source.sha, mode: result.mode, integrity: result.artifact.integrity }));
 }

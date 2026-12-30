@@ -82,8 +82,25 @@ export async function createAdapters({ repository, token = process.env.GITHUB_TO
     return response.data;
   };
   const runGit = (...args) => execFileSync("git", args, { cwd, encoding: "utf8", timeout: timeoutMs, maxBuffer: maxBody }).trim();
+  // npm only sees OIDC: empty HOME/config, no ambient tokens or npm_config_* overrides.
+  const withIsolatedNpm = (prefix, run) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+    try {
+      const home = path.join(dir, "home");
+      fs.mkdirSync(home);
+      const userConfig = path.join(dir, "user.npmrc");
+      const globalConfig = path.join(dir, "global.npmrc");
+      fs.writeFileSync(userConfig, "\n", { mode: 0o600 });
+      fs.writeFileSync(globalConfig, "\n");
+      const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^(?:.*NPM.*TOKEN|NODE_AUTH_TOKEN|npm_config_.*)$/i.test(key)));
+      Object.assign(env, { HOME: home, NPM_CONFIG_USERCONFIG: userConfig, NPM_CONFIG_GLOBALCONFIG: globalConfig, npm_config_userconfig: userConfig, npm_config_globalconfig: globalConfig });
+      const version = npmCli(["--version"], { cwd: dir, env }, npmCommand).trim();
+      assert.ok(semver.satisfies(version, "^11.21.0 || >=12.2.0"), "npm ^11.21.0 || >=12.2.0 is required for trusted publishing and dist-tag OIDC");
+      run(dir, (args) => npmCli(args, { cwd: dir, env, timeout: npmMutationTimeoutMs }, npmCommand));
+    } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+  };
   const api = {
-    async validateSource(source, { mode = "release" } = {}) {
+    async validateSource(source, { mode = "release", started = false } = {}) {
       assert.match(source.sha, shaPattern);
       assert.match(source.tag, /^v(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)$/);
       assert.equal(source.tag, `v${source.version}`);
@@ -92,6 +109,13 @@ export async function createAdapters({ repository, token = process.env.GITHUB_TO
       assert.ok(mode === "release" || mode === "recovery");
       assert.match(trustedSha ?? "", shaPattern, "verified trusted main SHA is required before publishing");
       const main = await requestGithub(["git", "ref", "heads", "main"]);
+      if (started && main?.object?.sha !== trustedSha) {
+        // page=2 omits the file list, keeping the comparison small.
+        assert.match(main?.object?.sha ?? "", shaPattern);
+        const compared = await request(`${repoPath(repository, "compare", `${trustedSha}...${main.object.sha}`)}?per_page=1&page=2`, { token });
+        assert.equal(compared.data?.status, "ahead", "GitHub main was rewritten during publication");
+        return;
+      }
       assert.equal(main?.object?.sha, trustedSha, "GitHub main moved after trusted-source verification");
       const localMain = runGit("rev-parse", "origin/main");
       assert.equal(localMain, trustedSha, "local trusted checkout is not the verified current main SHA");
@@ -182,7 +206,7 @@ export async function createAdapters({ repository, token = process.env.GITHUB_TO
     async createRelease(tag, sha) {
       assert.match(tag, /^v(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)$/);
       assert.match(sha, shaPattern);
-      const release = await requestGithub(["releases"], { method: "POST", body: { tag_name: tag, target_commitish: sha, name: tag, body: "", draft: false, prerelease: false } });
+      const release = await requestGithub(["releases"], { method: "POST", body: { tag_name: tag, target_commitish: sha, name: tag, body: "", draft: false, prerelease: false, make_latest: "legacy" } });
       assert.equal(release.tag_name, tag);
       assert.equal(release.draft, false);
       assert.equal(release.prerelease, false);
@@ -191,40 +215,16 @@ export async function createAdapters({ repository, token = process.env.GITHUB_TO
       npmPackage(packageName);
       assert.equal(tag, "pi-release-candidate");
       assert.ok(Buffer.isBuffer(bytes) && bytes.length > 0);
-      const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-release-publish-"));
-      try {
+      withIsolatedNpm("pi-release-publish-", (dir, npm) => {
         const file = path.join(dir, `${packageName.replaceAll("/", "-")}.tgz`);
         fs.writeFileSync(file, bytes, { flag: "wx", mode: 0o600 });
-        const home = path.join(dir, "home");
-        fs.mkdirSync(home);
-        const userConfig = path.join(dir, "user.npmrc");
-        const globalConfig = path.join(dir, "global.npmrc");
-        fs.writeFileSync(userConfig, "\n", { mode: 0o600 });
-        fs.writeFileSync(globalConfig, "\n");
-        const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^(?:.*NPM.*TOKEN|NODE_AUTH_TOKEN|npm_config_.*)$/i.test(key)));
-        Object.assign(env, { HOME: home, NPM_CONFIG_USERCONFIG: userConfig, NPM_CONFIG_GLOBALCONFIG: globalConfig, npm_config_userconfig: userConfig, npm_config_globalconfig: globalConfig });
-        const version = npmCli(["--version"], { cwd: dir, env }, npmCommand).trim();
-        assert.ok(semver.gte(version, "11.21.0"), "npm 11.21.0+ is required for trusted publishing and dist-tag OIDC");
-        npmCli(["publish", file, "--access", "public", "--provenance", "--tag", tag], { cwd: dir, env, timeout: npmMutationTimeoutMs }, npmCommand);
-      } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+        npm(["publish", file, "--access", "public", "--provenance", "--tag", tag]);
+      });
     },
     async promoteLatest(packageName, version) {
       npmPackage(packageName);
       assert.match(version, /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/);
-      const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-release-dist-tag-"));
-      try {
-        const home = path.join(dir, "home");
-        fs.mkdirSync(home);
-        const userConfig = path.join(dir, "user.npmrc");
-        const globalConfig = path.join(dir, "global.npmrc");
-        fs.writeFileSync(userConfig, "\n");
-        fs.writeFileSync(globalConfig, "\n");
-        const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^(?:.*NPM.*TOKEN|NODE_AUTH_TOKEN|npm_config_.*)$/i.test(key)));
-        Object.assign(env, { HOME: home, NPM_CONFIG_USERCONFIG: userConfig, NPM_CONFIG_GLOBALCONFIG: globalConfig, npm_config_userconfig: userConfig, npm_config_globalconfig: globalConfig });
-        const npmVersion = npmCli(["--version"], { cwd: dir, env }, npmCommand).trim();
-        assert.ok(semver.gte(npmVersion, "11.21.0"), "npm 11.21.0+ is required for OIDC dist-tag promotion");
-        npmCli(["dist-tag", "add", `${packageName}@${version}`, "latest"], { cwd: dir, env, timeout: npmMutationTimeoutMs }, npmCommand);
-      } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+      withIsolatedNpm("pi-release-dist-tag-", (_dir, npm) => npm(["dist-tag", "add", `${packageName}@${version}`, "latest"]));
     },
   };
   return api;

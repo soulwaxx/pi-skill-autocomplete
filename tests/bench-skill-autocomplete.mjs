@@ -35,6 +35,7 @@ for (const size of [10, 100, 1000]) {
     name: `skill:skill-${String(i).padStart(4, "0")}`,
     description: `Description for representative skill ${i}`,
     source: "skill",
+    sourceInfo: { path: `/benchmark/${i}/SKILL.md` },
   }));
   let provider;
   let wrappedSearches = 0;
@@ -51,6 +52,34 @@ for (const size of [10, 100, 1000]) {
   }
   results.push({ registrySize: size, typing: summarize(samples), wrappedSkillSearches: wrappedSearches, observedNodeReadFileSyncCalls: typingReadCalls });
 }
+
+// Completion on the last line of a long prompt: cost should not grow with the line count per returned item.
+const multilineResults = [];
+for (const lineCount of [1, 100, 10000]) {
+  const commands = Array.from({ length: 100 }, (_, i) => ({
+    name: `skill:skill-${String(i).padStart(4, "0")}`,
+    description: `Description for representative skill ${i}`,
+    source: "skill",
+    sourceInfo: { path: `/benchmark/${i}/SKILL.md` },
+  }));
+  let provider;
+  const pi = { on(event, handler) { if (event === "session_start") this.start = handler; }, registerMarkdownTransformer() {}, getCommands() { return commands; } };
+  const ctx = { mode: "tui", ui: { addAutocompleteProvider(factory) { provider = factory({ triggerCharacters: [], async getSuggestions() { return null; }, applyCompletion() { throw new Error("unexpected delegation"); } }); } } };
+  extension(pi);
+  await pi.start({}, ctx);
+  const lines = [...Array(lineCount - 1).fill("representative prompt line"), ":skill-"];
+  const samples = [];
+  for (let i = 0; i < 250; i++) {
+    const start = performance.now();
+    const suggestions = await provider.getSuggestions(lines, lineCount - 1, 7, { signal, force: false });
+    const applied = provider.applyCompletion(lines, lineCount - 1, 7, suggestions.items[0], suggestions.prefix);
+    const elapsed = performance.now() - start;
+    assert.equal(applied.lines.at(-1), "[[skill:skill-0000]]");
+    if (i >= 25) samples.push(elapsed);
+  }
+  multilineResults.push({ lineCount, registrySize: commands.length, completeAndApply: summarize(samples) });
+}
+results.push({ multilineCompletion: multilineResults });
 
 const scannerResults = [];
 for (const count of [1000, 4000, 16000]) {

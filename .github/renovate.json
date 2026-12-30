@@ -8,6 +8,7 @@
   "labels": ["dependencies"],
   "prConcurrentLimit": 3,
   "prHourlyLimit": 0,
+  "rebaseWhen": "behind-base-branch",
   "dependencyDashboard": false,
   "automerge": false,
   "vulnerabilityAlerts": {
