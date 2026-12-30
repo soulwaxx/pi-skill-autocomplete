@@ -23,7 +23,7 @@ import { readFileSync } from "node:fs";
 import { dirname } from "node:path";
 import { stripFrontmatter } from "@earendil-works/pi-coding-agent";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { compactSkillReferenceDisplay, expandSkillReferences } from "./skill-reference-parser.ts";
+import { compactSkillReferenceDisplay, expandSkillReferences, isReferenceName, needsSkillExpansion, registeredSkills } from "./skill-reference-parser.ts";
 import { fuzzyMatch } from "@earendil-works/pi-tui";
 import type {
 	AutocompleteItem,
@@ -33,7 +33,10 @@ import type {
 
 const TRIGGER = ":";
 const MAX_DESC = 60;
-const SKILL_NAME_CHARS = /[A-Za-z0-9-]/;
+// A typed query starts with a letter or digit, which leaves `::`, `:)`, `:-)` and `:/` alone.
+const QUERY_START = /^[\p{L}\p{N}]/u;
+// Queries with other punctuation (`code_review`, `wiki.vault`, `ns:tool`) match names only.
+const PLAIN_QUERY = /^[\p{L}\p{N}-]*$/u;
 // A colon only starts a skill token at a real boundary — never inside
 // `http://`, `12:30`, `key:value`, etc. — so normal typing is not hijacked.
 const BOUNDARY_BEFORE = /[\s(\[{,]/;
@@ -47,12 +50,13 @@ interface Detected {
 
 /** Detect a `:query` skill token ending at the cursor, or null. */
 function detectToken(line: string, col: number): Detected | null {
+	// The trigger is the last colon at a boundary, so later colons stay part of the name.
 	let i = col - 1;
-	while (i >= 0 && SKILL_NAME_CHARS.test(line[i])) i--;
-	if (i < 0 || line[i] !== TRIGGER) return null;
-	const isBoundary = i === 0 || BOUNDARY_BEFORE.test(line[i - 1]);
-	if (!isBoundary) return null;
-	return { colonCol: i, query: line.slice(i + 1, col) };
+	while (i >= 0 && !(line[i] === TRIGGER && (i === 0 || BOUNDARY_BEFORE.test(line[i - 1])))) i--;
+	if (i < 0) return null;
+	const query = line.slice(i + 1, col);
+	if (query !== "" && !(QUERY_START.test(query) && isReferenceName(query))) return null;
+	return { colonCol: i, query };
 }
 
 function truncate(text: string): string {
@@ -60,65 +64,59 @@ function truncate(text: string): string {
 	return oneLine.length > MAX_DESC ? `${oneLine.slice(0, MAX_DESC - 1)}…` : oneLine;
 }
 
-interface LoadedSkill {
-	name: string;
-	description: string;
+type Skill = ReturnType<typeof registeredSkills>[number];
+
+/** Rank of a skill for a query (lower is better), or undefined when it does not match. */
+function matchTier(skill: Skill, query: string): number | undefined {
+	const q = query.toLowerCase();
+	if (q === "") return 0;
+	const name = skill.name.toLowerCase();
+	if (name === q) return 0;
+	if (name.startsWith(q)) return 1;
+	if (name.includes(q)) return 2;
+	if (fuzzyMatch(q, name).matches) return 3;
+	if (PLAIN_QUERY.test(q) && skill.description?.toLowerCase().includes(q)) return 4;
+	return undefined;
 }
 
-function loadedSkills(pi: ExtensionAPI): LoadedSkill[] {
-	return pi.getCommands()
-		.filter((command) => command.source === "skill" && command.name.startsWith("skill:"))
-		.map((command) => ({
-			name: command.name.slice("skill:".length),
-			description: command.description ?? "",
-		}));
+/** Read a referenced skill file, rejecting files that would load nothing or leak frontmatter. */
+function readSkill(path: string): { body: string; directory: string } {
+	const source = readFileSync(path, "utf8").replace(/^\uFEFF/, "").replace(/\r\n?/g, "\n");
+	let body = source;
+	// Only an exact `---` line opens frontmatter; a body starting `----` or `---foo` is plain text.
+	if (/^---[ \t]*(?:\n|$)/.test(source)) {
+		// Pi closes the block at the first `\n---`, whatever follows on that line, and returns an
+		// unterminated block as body text. Require that first match to be an exact closing line.
+		const closing = source.match(/\n---(.*)/);
+		if (!closing || !/^[ \t]*$/.test(closing[1])) throw new Error(`Unterminated frontmatter in skill file: ${path}`);
+		body = stripFrontmatter(source); // Throws on malformed YAML.
+	}
+	body = body.trim();
+	if (!body) throw new Error(`Empty skill file: ${path}`);
+	return { body, directory: dirname(path) };
 }
 
 function makeProvider(
 	pi: ExtensionAPI,
 	current: AutocompleteProvider,
 ): AutocompleteProvider {
-	let generation = 0;
-	const owned = new WeakMap<AutocompleteItem, { generation: number; signal: AbortSignal; lines: string[]; cursorLine: number; cursorCol: number; prefix: string }>();
+	// Ownership is by item identity only: Pi may apply an item from an older, even cancelled,
+	// request to the token as it is now, so the token is revalidated on apply.
+	const owned = new WeakMap<AutocompleteItem, Skill>();
 
-	const matchSkills = (
-		query: string,
-		signal: AbortSignal,
-		lines: string[],
-		cursorLine: number,
-		cursorCol: number,
-	): AutocompleteItem[] => {
-		const generationAtStart = generation;
-		const q = query.toLowerCase();
-		const ranked = loadedSkills(pi).flatMap((skill) => {
-			const name = skill.name.toLowerCase();
-			const description = skill.description.toLowerCase();
-			let tier: number;
-			if (q === "") tier = 0;
-			else if (name === q) tier = 0;
-			else if (name.startsWith(q)) tier = 1;
-			else if (name.includes(q)) tier = 2;
-			else if (fuzzyMatch(q, name).matches) tier = 3;
-			else if (description.includes(q)) tier = 4;
-			else return [];
-			return [{ skill, tier }];
+	const matchSkills = (query: string): AutocompleteItem[] => {
+		const ranked = registeredSkills(pi.getCommands()).flatMap((skill) => {
+			const tier = matchTier(skill, query);
+			return tier === undefined ? [] : [{ skill, tier }];
 		});
 		ranked.sort((a, b) => a.tier - b.tier || (a.skill.name < b.skill.name ? -1 : a.skill.name > b.skill.name ? 1 : 0));
-		if (signal.aborted || generationAtStart !== generation) return [];
 		return ranked.map(({ skill }) => {
 			const item: AutocompleteItem = {
 				value: skill.name,
 				label: skill.name,
 				description: skill.description ? truncate(skill.description) : undefined,
 			};
-			owned.set(item, {
-				generation: generationAtStart,
-				signal,
-				lines: [...lines],
-				cursorLine,
-				cursorCol,
-				prefix: query,
-			});
+			owned.set(item, skill);
 			return item;
 		});
 	};
@@ -134,14 +132,11 @@ function makeProvider(
 		): Promise<AutocompleteSuggestions | null> {
 			const line = lines[cursorLine] ?? "";
 			const token = detectToken(line, cursorCol);
-			generation++;
-			if (token) {
-				if (options.signal.aborted) return current.getSuggestions(lines, cursorLine, cursorCol, options);
-				const items = matchSkills(token.query, options.signal, lines, cursorLine, cursorCol);
-				if (options.signal.aborted) return current.getSuggestions(lines, cursorLine, cursorCol, options);
-				// Only claim the dropdown when we actually match something (or the
-				// bare colon was typed / Tab forced it); otherwise stay out of the way.
-				if (items.length > 0 || token.query === "" || options.force) {
+			if (token && !options.signal.aborted) {
+				const items = matchSkills(token.query);
+				// Only claim the dropdown when we actually match something (or the bare
+				// colon was typed / Tab forced a plain query); otherwise stay out of the way.
+				if (items.length > 0 || (PLAIN_QUERY.test(token.query) && (token.query === "" || options.force))) {
 					return { items, prefix: token.query };
 				}
 			}
@@ -149,27 +144,18 @@ function makeProvider(
 		},
 
 		applyCompletion(lines, cursorLine, cursorCol, item, prefix) {
+			const skill = owned.get(item);
+			if (!skill) return current.applyCompletion(lines, cursorLine, cursorCol, item, prefix);
 			const line = lines[cursorLine] ?? "";
 			const token = detectToken(line, cursorCol);
-			const owner = owned.get(item);
-			if (
-				token && owner && !owner.signal.aborted && owner.generation === generation &&
-				owner.cursorLine === cursorLine && owner.cursorCol === cursorCol &&
-				owner.prefix === prefix && owner.lines.length === lines.length &&
-				owner.lines.every((value, index) => value === lines[index]) &&
-				token.query === prefix
-			) {
-				const next = [...lines];
-				const insertion = `[[skill:${item.value}]]`;
-				next[cursorLine] =
-					line.slice(0, token.colonCol) + insertion + line.slice(cursorCol);
-				return {
-					lines: next,
-					cursorLine,
-					cursorCol: token.colonCol + insertion.length,
-				};
+			// A stale item of ours is never delegated: the wrapped provider would splice in the bare name.
+			if (!token || token.query !== prefix || matchTier(skill, token.query) === undefined) {
+				return { lines, cursorLine, cursorCol };
 			}
-			return current.applyCompletion(lines, cursorLine, cursorCol, item, prefix);
+			const next = [...lines];
+			const insertion = `[[skill:${item.value}]]`;
+			next[cursorLine] = line.slice(0, token.colonCol) + insertion + line.slice(cursorCol);
+			return { lines: next, cursorLine, cursorCol: token.colonCol + insertion.length };
 		},
 
 		shouldTriggerFileCompletion(lines, cursorLine, cursorCol) {
@@ -182,18 +168,15 @@ function makeProvider(
 }
 
 export default function skillAutocompleteExtension(pi: ExtensionAPI): void {
-	pi.registerMarkdownTransformer((markdown, context) =>
-		context.messageType === "user" ? compactSkillReferenceDisplay(markdown) : markdown,
-	);
+	pi.registerMarkdownTransformer((markdown) => compactSkillReferenceDisplay(markdown), { messageTypes: ["user"] });
 	pi.on("input", (event, ctx) => {
-		if ((ctx.mode !== "tui" && ctx.mode !== "rpc") || event.source === "extension") {
+		// needsSkillExpansion keeps ordinary input from querying the command registry. It also admits
+		// input whose references were all removed, so that its stale appendix is stripped.
+		if ((ctx.mode !== "tui" && ctx.mode !== "rpc") || event.source === "extension" || !needsSkillExpansion(event.text)) {
 			return { action: "continue" };
 		}
 		try {
-			const expanded = expandSkillReferences(event.text, pi.getCommands(), (path) => {
-				const body = stripFrontmatter(readFileSync(path, "utf8")).trim();
-				return { body, directory: dirname(path) };
-			});
+			const expanded = expandSkillReferences(event.text, pi.getCommands(), readSkill);
 			return expanded ? { action: "transform", text: expanded.text } : { action: "continue" };
 		} catch (error) {
 			const reason = error instanceof Error ? error.message : String(error);

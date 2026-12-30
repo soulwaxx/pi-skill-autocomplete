@@ -8,13 +8,17 @@ const shaPattern = /^[0-9a-f]{40}$/;
 const parser = new CommitParser({
   headerPattern: /^(\w*)(?:\(([^)]+)\))?(!)?: (.+)$/,
   headerCorrespondence: ["type", "scope", "breaking", "subject"],
+  // Only the specification's uppercase "BREAKING CHANGE: " footer counts, never prose that mentions it.
+  noteKeywords: ["BREAKING CHANGE", "BREAKING-CHANGE"],
+  // The description may start on the next line; (.*) keeps note text a string for the parser.
+  notesPattern: (keywords) => new RegExp(`^(${keywords}):(?: +|$)(.*)`),
 });
 const releaseTypes = new Set(["build", "chore", "ci", "docs", "feat", "fix", "perf", "refactor", "revert", "style", "test"]);
 
 export function parseReleaseCommit(message) {
   const parsed = parser.parse(message);
   assert.ok(parsed.type && releaseTypes.has(parsed.type) && parsed.subject, `invalid or unsupported Conventional Commit: ${message}`);
-  return { type: parsed.type, breaking: Boolean(parsed.breaking) || parsed.notes.some((note) => /^BREAKING[ -]CHANGE$/i.test(note.title)) };
+  return { type: parsed.type, breaking: Boolean(parsed.breaking) || parsed.notes.length > 0 };
 }
 
 export function latestStableTag(tags) {
@@ -32,30 +36,15 @@ export function selectReleaseVersion({ tags, commits }) {
   const previous = latestStableTag(tags);
   assert.ok(Array.isArray(commits) && commits.length > 0, "release selection requires relevant Conventional Commit messages");
   const parsedCommits = commits.map(parseReleaseCommit);
-  if (!previous) return { version: "0.1.0", tag: "v0.1.0", bootstrap: true, previous: null };
-  let bump = null;
-  for (let index = 0; index < commits.length; index++) {
-    const commit = parsedCommits[index];
-    const candidate = commit.breaking ? "major" : commit.type === "feat" ? "minor" : "patch";
-    if (bump === null || semver.gt(semver.inc(previous, candidate), semver.inc(previous, bump))) bump = candidate;
-  }
-  if (!bump) return null;
+  if (!previous) return { version: "0.1.0", tag: "v0.1.0" };
+  const bump = parsedCommits.some((commit) => commit.breaking) ? "major" : parsedCommits.some((commit) => commit.type === "feat") ? "minor" : "patch";
   const version = semver.inc(previous, bump);
   assert.ok(version, "could not calculate next stable release");
-  return { version, tag: `v${version}`, bootstrap: false, previous };
+  return { version, tag: `v${version}` };
 }
 
 export function artifactIntegrity(bytes) {
   return `sha512-${createHash("sha512").update(bytes).digest("base64")}`;
-}
-
-export async function missingOnlyOn404(read) {
-  try {
-    return await read();
-  } catch (error) {
-    if (error?.status === 404 || error?.code === "E404") return null;
-    throw error;
-  }
 }
 
 function assertSource(source) {
@@ -150,22 +139,27 @@ export async function publishRelease({ source, artifact, packageName }, adapters
   if (mode === "recovery" && tag === null) assert.fail("recovery requires an existing stable tag; npm-only historical states need manual source review");
   if (tag === null && (npm !== null || release !== null)) assert.fail("incomplete release state has immutable outputs but no source tag; manual recovery review is required");
 
+  // A main advance must not strand a partial publication: once any immutable output
+  // exists, the source only has to remain on (fast-forwarded) main.
+  let started = tag !== null;
+  const beforeWrite = async () => {
+    await adapters.validateSource(source, { mode, started });
+    started = true;
+  };
+
   // Create the exact-source tag first so an interrupted npm publication always
   // has a stable, source-verified tag from which the shared recovery path can run.
   if (tag === null) {
-    await adapters.validateSource(source, { mode });
+    await beforeWrite();
     await adapters.createTag(source.tag, source.sha);
   }
   if (npm === null) {
-    await adapters.validateSource(source, { mode });
+    await beforeWrite();
     await adapters.publishTarball(packageName, artifact.bytes, { tag: "pi-release-candidate" });
-    const visible = await waitForNpm(adapters, packageName, source, artifact, visibility);
-    assert.equal(visible.version, source.version);
-    assert.equal(visible.gitHead, source.sha);
-    assert.equal(visible.dist?.integrity, artifact.integrity);
+    await waitForNpm(adapters, packageName, source, artifact, visibility);
   }
   if (release === null) {
-    await adapters.validateSource(source, { mode });
+    await beforeWrite();
     await adapters.createRelease(source.tag, source.sha);
   }
 
@@ -173,7 +167,7 @@ export async function publishRelease({ source, artifact, packageName }, adapters
   const latest = await readLatest(adapters, packageName);
   const promotedLatest = latest === null || compareStable(source.version, latest) > 0;
   if (promotedLatest) {
-    await adapters.validateSource(source, { mode });
+    await beforeWrite();
     await adapters.promoteLatest(packageName, source.version);
   }
   return { version: source.version, tag: source.tag, published: npm === null, createdTag: tag === null, createdRelease: release === null, promotedLatest };

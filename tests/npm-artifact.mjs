@@ -50,7 +50,8 @@ function run(command, args, options = {}) {
 try {
   const sourceManifest = JSON.parse(readFileSync(join(repoRoot, "package.json"), "utf8"));
   const pack = run("npm", ["pack", "--json", "--pack-destination", tempRoot], { cwd: repoRoot });
-  const packed = JSON.parse(pack.stdout)[0];
+  // npm 11 prints an array; npm 12 prints an object keyed by package name.
+  const [packed] = Object.values(JSON.parse(pack.stdout));
   const tarball = join(tempRoot, packed.filename);
   const expectedFiles = ["LICENSE", "README.md", "extensions/skill-autocomplete.ts", "extensions/skill-reference-parser.ts", "package.json"].sort();
   assert.deepEqual(packed.files.map(({ path }) => path).sort(), expectedFiles, "tarball contains only the public runtime allowlist");

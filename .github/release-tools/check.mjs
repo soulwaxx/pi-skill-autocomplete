@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import * as fs from "node:fs";
+import semver from "semver";
 
 const read = (file) => fs.readFileSync(file, "utf8");
 const pkg = JSON.parse(read("package.json"));
@@ -34,6 +35,8 @@ const pinnedVersion = (text, name, datasource, depName) => {
 };
 const npmVersion = pinnedVersion(ci, "NPM_VERSION", "npm", "npm");
 assert.equal(pinnedVersion(release, "NPM_VERSION", "npm", "npm"), npmVersion, "CI and release must use the same npm CLI");
+// OIDC dist-tag support arrived in 11.21.0 and, on the 12 line, only in 12.2.0.
+assert.ok(semver.satisfies(npmVersion, "^11.21.0 || >=12.2.0"), "npm CLI must support trusted-publishing dist-tags");
 pinnedVersion(ci, "ACTIONLINT_VERSION", "github-releases", "rhysd/actionlint");
 pinnedVersion(renovateWorkflow, "renovate-version", "docker", "ghcr.io/renovatebot/renovate");
 for (const workflow of [ci, release]) {
@@ -66,8 +69,16 @@ assert.match(release, /recovery_tag:/);
 assert.match(release, /cancel-in-progress: false/);
 assert.match(release, /PREPARED_INTEGRITY/);
 assert.match(verifyJob, /GH_TOKEN: \$\{\{ github\.token \}\}/);
-assert.match(verifyJob, /release-source\.mjs verify "\$TRUSTED_SHA"/);
-assert.match(verifyJob, /node \.github\/release-tools\/release-source\.mjs verify "\$SHA"/);
+// Pushes verify PR CI evidence; tag recovery must not depend on unexpired evidence.
+const sourceStep = verifyJob.match(/if \[ "\$EVENT_NAME" = workflow_dispatch \]; then\n([\s\S]*?)\n +else\n([\s\S]*?)\n +fi\n([^\n]*)/);
+assert.ok(sourceStep, "release source selection must separate recovery from ordinary pushes");
+const [, recoveryBranch, pushBranch, afterSelection] = sourceStep;
+assert.match(recoveryBranch, /\[\[ "\$RECOVERY_TAG" =~ \^v/, "recovery must require a canonical stable tag");
+assert.match(recoveryBranch, /git rev-parse --verify "refs\/tags\/\$\{RECOVERY_TAG\}\^\{commit\}"/, "recovery source must come from the existing tag");
+assert.doesNotMatch(recoveryBranch, /release-source\.mjs/, "recovery must not require fresh CI evidence");
+assert.match(pushBranch, /release-source\.mjs verify "\$TRUSTED_SHA"/, "ordinary releases must verify PR CI evidence");
+assert.match(afterSelection, /git merge-base --is-ancestor "\$SHA" origin\/main/, "release source must be on main");
+assert.match(release, /recovery_tag:\n(?: +.*\n)*? +required: true/, "recovery tag must stay required");
 assert.match(verifyJob, /npm run release:check/);
 assert.match(verifyJob, /npm audit --audit-level=high/);
 assert.match(verifyJob, /npm audit --prefix \.github\/release-tools --audit-level=high/);
@@ -75,7 +86,11 @@ assert.match(verifyJob, /release\.mjs prepare/);
 assert.match(verifyJob, /actions\/upload-artifact@/);
 assert.doesNotMatch(verifyJob, /contents: write|id-token: write|npm run (check|test|bench)/, "read-only preparation reuses PR CI and tests the actual prepared artifact");
 assert.match(publishJob, /contents: write\s+id-token: write/);
+assert.match(publishJob, /^ {4}needs: \[verify\]$/m, "publish must be gated on a successful verify job");
+assert.doesNotMatch(publishJob, /\b(always|failure|cancelled)\(\)/, "publish must keep the default success gate");
 assert.match(publishJob, /actions\/download-artifact@/);
+assert.match(verifyJob, /prepared_artifact_id: \$\{\{ steps\.upload\.outputs\.artifact-id \}\}/, "verify must output the uploaded artifact");
+assert.match(publishJob, /artifact-ids: \$\{\{ needs\.verify\.outputs\.prepared_artifact_id \}\}/, "publish must download the verified upload, including on failed-job reruns");
 assert.match(publishJob, /Confirm verified main is still current before publication/);
 assert.match(publishJob, /publish-prepared\.mjs/);
 assert.doesNotMatch(publishJob, /npm run (check|test)|npm ci --ignore-scripts/);
@@ -94,6 +109,7 @@ assert.ok(renovate.extends.includes("helpers:pinGitHubActionDigests"));
 assert.equal(renovate.semanticCommits, "enabled");
 assert.equal(renovate.semanticCommitType, "chore");
 assert.equal(renovate.automerge, false);
+assert.equal(renovate.rebaseWhen, "behind-base-branch", "main requires up-to-date branches");
 assert.equal(renovate.vulnerabilityAlerts.enabled, true);
 assert.equal(renovate.osvVulnerabilityAlerts, true);
 assert.equal(renovate.customManagers.length, 1);

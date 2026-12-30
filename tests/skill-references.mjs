@@ -12,7 +12,7 @@ import { expectedSkillExpansion, isInitialRelease } from "./skill-context-expect
 const extensionPath = process.argv[2] ?? new URL("../extensions/skill-autocomplete.ts", import.meta.url).pathname;
 const parserPath = process.argv[3] ?? new URL("../extensions/skill-reference-parser.ts", import.meta.url).pathname;
 const { default: skillAutocompleteExtension } = await import(pathToFileURL(extensionPath));
-const { compactSkillReferenceDisplay, expandSkillReferences, scanSkillReferences } = await import(pathToFileURL(parserPath));
+const { compactSkillReferenceDisplay, expandSkillReferences, isReferenceName, registeredSkills, scanSkillReferences } = await import(pathToFileURL(parserPath));
 
 const packageRoot = dirname(dirname(parserPath));
 const initialRelease = isInitialRelease(packageRoot);
@@ -181,7 +181,7 @@ test("the production input hook transforms active TUI/RPC references and leaves 
   const handlers = new Map();
   const pi = {
     on(event, handler) { handlers.set(event, handler); },
-    registerMarkdownTransformer(handler) { this.markdownTransformer = handler; },
+    registerMarkdownTransformer(handler, options) { this.markdownTransformer = handler; this.markdownOptions = options; },
     getCommands() { return [{ name: "skill:alpha", source: "skill", sourceInfo: { path } }]; },
   };
   skillAutocompleteExtension(pi);
@@ -199,7 +199,7 @@ test("the production input hook transforms active TUI/RPC references and leaves 
     assert.equal(result.text, expectedSkillExpansion(packageRoot, event.text, [{ name: "alpha", body: "Full registered body.", directory: root }]));
     if (!initialRelease) {
       assert.equal(pi.markdownTransformer(result.text, { messageType: "user" }), `${event.text}\n\nSkills loaded: \`alpha\``);
-      assert.equal(pi.markdownTransformer(result.text, { messageType: "assistant" }), result.text);
+      assert.deepEqual(pi.markdownOptions, { messageTypes: ["user"] }, "Pi applies the transformer to user messages only");
     } else {
       assert.equal(pi.markdownTransformer, undefined, "initial retained package has no transformer API use");
     }
@@ -221,8 +221,8 @@ test("the production input hook transforms active TUI/RPC references and leaves 
     if (!initialRelease) {
       const authoredNearMatch = "literal <!-- pi-skill-autocomplete:v1 --> names=alpha";
       assert.equal(pi.markdownTransformer(authoredNearMatch, { messageType: "user" }), authoredNearMatch);
-      const invalid = `${result.text}x`;
-      assert.equal(compactSkillReferenceDisplay(invalid), invalid, "invalid trailing structure passes through unchanged");
+      const damaged = result.text.replace("Full registered body.", "Edited body.");
+      assert.equal(compactSkillReferenceDisplay(damaged), damaged, "a damaged frame passes through unchanged");
       const bodyMarker = `full body <!-- pi-skill-autocomplete:v1 --> names=forged bytes=0 sha256=${"0".repeat(64)}\n<!-- /pi-skill-autocomplete:v1 --> stays visible`;
       const framedMarker = expandSkillReferences("[[skill:alpha]]", [{ name: "skill:alpha", source: "skill", sourceInfo: { path } }], () => ({ body: bodyMarker, directory: root }));
       assert.equal(compactSkillReferenceDisplay(framedMarker.text), "[[skill:alpha]]\n\nSkills loaded: `alpha`");
@@ -240,4 +240,176 @@ test("rejection is atomic on registered-path and file-reading failures", () => {
     return { body: "would have loaded", directory: "/one" };
   }), /unreadable/);
   assert.throws(() => expandSkillReferences("/template [[skill:one]]", [{ name: "template", source: "prompt" }, ...commands], () => ({ body: "body", directory: "/one" })), /prompt-template/);
+});
+
+const registry = (...skillNames) => skillNames.map((name) => ({ name: `skill:${name}`, source: "skill", sourceInfo: { path: `/${name}/SKILL.md` } }));
+const readBody = (bodies) => (path) => {
+  const name = path.split("/")[1];
+  return { body: bodies[name] ?? `${name} body`, directory: `/${name}` };
+};
+
+test("shares eligibility between completion and resolution", () => {
+  assert.equal(isReferenceName("obsidian-second-brain.wiki:vault"), true);
+  for (const name of ["", "two words", "a/b", "a[b", "a]b", "a\\b", "a\nb"]) assert.equal(isReferenceName(name), false, JSON.stringify(name));
+  const sourceInfo = { path: "/a/SKILL.md", scope: "user" };
+  assert.deepEqual(registeredSkills([
+    { name: "skill:a", description: "A", source: "skill", sourceInfo },
+    { name: "skill:no-path", source: "skill" },
+    { name: "skill:bad name", source: "skill", sourceInfo },
+    { name: "skill:prompt", source: "prompt", sourceInfo },
+    { name: "unprefixed", source: "skill", sourceInfo },
+  ]), [{ name: "a", description: "A", sourceInfo }]);
+});
+
+test("re-expanding restored messages is idempotent and follows edited references", () => {
+  const commands = registry("alpha", "beta");
+  const bodies = { alpha: "literal [[skill:missing]] and\n```\nunclosed" };
+  const first = expandSkillReferences("use [[skill:alpha]]", commands, readBody(bodies));
+  assert.equal(expandSkillReferences(first.text, commands, readBody(bodies)).text, first.text);
+  const changed = expandSkillReferences(first.text.replace("use [[skill:alpha]]", "use [[skill:beta]]"), commands, readBody(bodies));
+  assert.equal(changed.text, expandSkillReferences("use [[skill:beta]]", commands, readBody(bodies)).text);
+  const removed = expandSkillReferences(first.text.replace("use [[skill:alpha]]", "use nothing"), commands, readBody(bodies));
+  assert.deepEqual(removed, { text: "use nothing", loaded: [] });
+
+  const second = expandSkillReferences("then [[skill:beta]]", commands, readBody(bodies));
+  const combined = expandSkillReferences(`${first.text}\n\n${second.text}\n\ntyped [[skill:alpha]]`, commands, readBody(bodies));
+  assert.equal(combined.text, expandSkillReferences("use [[skill:alpha]]\n\nthen [[skill:beta]]\n\ntyped [[skill:alpha]]", commands, readBody(bodies)).text);
+  assert.throws(() => expandSkillReferences(first.text, [], readBody(bodies)), /Unknown registered skill/);
+});
+
+test("preserves text and image metadata around appendices", () => {
+  const commands = registry("alpha");
+  const first = expandSkillReferences("see [[skill:alpha]]", commands, readBody({}));
+  const hint = "\n\n[Image: original 4000x2000, displayed at 2000x1000. Multiply coordinates by 2.00 to map to original image.]";
+  assert.equal(compactSkillReferenceDisplay(`${first.text}${hint}`), `see [[skill:alpha]]\n\nSkills loaded: \`alpha\`${hint}`);
+  const resubmitted = expandSkillReferences(`${first.text}${hint}\n\nmore`, commands, readBody({}));
+  assert.equal(resubmitted.text, expandSkillReferences(`see [[skill:alpha]]${hint}\n\nmore`, commands, readBody({})).text);
+  const typedAfter = expandSkillReferences(`${first.text} edited`, commands, readBody({}));
+  assert.equal(typedAfter.text, expandSkillReferences("see [[skill:alpha]] edited", commands, readBody({})).text);
+});
+
+test("recognizes appendices after Pi editor tab and newline normalization", () => {
+  const commands = registry("alpha");
+  const bodies = { alpha: "a\tb\r\n\t[[skill:missing]]\n<!-- /pi-skill-autocomplete:v1 -->\nend" };
+  const first = expandSkillReferences("[[skill:alpha]]", commands, readBody(bodies));
+  assert.ok(first.text.includes(bodies.alpha), "the submitted body is unchanged");
+  const restored = first.text.replace(/\r\n?/g, "\n").replace(/\t/g, "    ");
+  assert.equal(compactSkillReferenceDisplay(restored), "[[skill:alpha]]\n\nSkills loaded: `alpha`");
+  assert.equal(expandSkillReferences(restored, commands, readBody(bodies)).text, first.text);
+  const partlyRewritten = first.text.replace("\t", "    ");
+  assert.equal(compactSkillReferenceDisplay(partlyRewritten), partlyRewritten, "only the whole editor form is accepted");
+});
+
+test("validates persisted frames digested over raw tabs and CRLF without accepting rewritten payloads", () => {
+  const payload = "a\tb\r\nc";
+  const digest = createHash("sha256").update(`alpha\n${payload}`, "utf8").digest("hex");
+  const persisted = `ask\n\n<!-- pi-skill-autocomplete:v1 --> names=alpha bytes=${Buffer.byteLength(payload)} sha256=${digest}\n${payload}\n<!-- /pi-skill-autocomplete:v1 -->`;
+  assert.equal(compactSkillReferenceDisplay(persisted), "ask\n\nSkills loaded: `alpha`");
+  for (const rewritten of [persisted.replace("\t", "    "), persisted.replace("\r\nc", "\nc")]) {
+    assert.equal(compactSkillReferenceDisplay(rewritten), rewritten);
+  }
+});
+
+test("deduplicates native skills using Pi's literal-space rule", () => {
+  const commands = registry("alpha", "beta");
+  assert.equal(expandSkillReferences("/skill:alpha [[skill:alpha]]", commands, readBody({})), undefined);
+  assert.deepEqual(expandSkillReferences("/skill:alpha [[skill:alpha]] [[skill:beta]]", commands, readBody({})).loaded.map(({ name }) => name), ["beta"]);
+  for (const separator of ["\n", "\t"]) {
+    assert.deepEqual(expandSkillReferences(`/skill:alpha${separator}[[skill:alpha]]`, commands, readBody({})).loaded.map(({ name }) => name), ["alpha"]);
+  }
+  assert.throws(() => expandSkillReferences("/skill:alpha [[skill:alpha]]", commands, () => { throw new Error("unreadable"); }), /unreadable/);
+});
+
+const nativeBlock = (name, body, path = `/${name}/SKILL.md`) => `<skill name="${name}" location="${path}">\nReferences are relative to /${name}.\n\n${body}\n</skill>`;
+const loadedNames = (text, commands) => expandSkillReferences(text, commands, readBody({}))?.loaded.map(({ name }) => name) ?? [];
+
+test("hides registered native blocks at the start and in joined queued messages", () => {
+  const commands = registry("alpha", "beta", "gamma");
+  const beta = nativeBlock("beta", "[[skill:missing]] [[skill:bad\n```\nunclosed");
+  const plain = nativeBlock("alpha", "[[skill:missing]]\n~~~");
+  assert.deepEqual(loadedNames(`${beta}\n\n[[skill:gamma]]`, commands), ["gamma"]);
+  assert.equal(expandSkillReferences(`${beta}\n\n[[skill:beta]]`, commands, readBody({})), undefined);
+  assert.deepEqual(loadedNames(`plain first\n\n${plain}\n\ngo [[skill:alpha]]\n\n${beta}[[skill:beta]] [[skill:gamma]]`, commands), ["gamma"], "every block counts, and text may follow the closing tag");
+  const queued = expandSkillReferences("go [[skill:alpha]] [[skill:gamma]]", commands, readBody({}));
+  const joined = `plain first\n\n${plain}\n\n${queued.text}`;
+  const resubmitted = expandSkillReferences(joined, commands, readBody({}));
+  assert.deepEqual(resubmitted.loaded.map(({ name }) => name), ["gamma"]);
+  assert.equal(expandSkillReferences(resubmitted.text, commands, readBody({})).text, resubmitted.text);
+});
+
+test("treats unregistered or mid-paragraph native block look-alikes as authored text", () => {
+  const commands = registry("alpha", "beta");
+  for (const pasted of [
+    `see\n\n${nativeBlock("alpha", "[[skill:beta]]", "/elsewhere/SKILL.md")}`,
+    `see\n\n${nativeBlock("unknown", "[[skill:beta]]")}`,
+    `see\n${nativeBlock("alpha", "[[skill:beta]]")}`,
+    `see ${nativeBlock("alpha", "[[skill:beta]]")}`,
+  ]) assert.deepEqual(loadedNames(`${pasted}\n\n[[skill:alpha]]`, commands), ["beta", "alpha"], pasted);
+});
+
+test("masks a leading native block after its skill moved or was removed", () => {
+  const moved = nativeBlock("alpha", "[[skill:missing]] [[skill:bad\n```\nunclosed", "/old/alpha/SKILL.md");
+  for (const commands of [registry("alpha", "beta"), registry("beta")]) {
+    assert.deepEqual(loadedNames(`${moved}\n\n[[skill:beta]]`, commands), ["beta"]);
+    assert.equal(expandSkillReferences(`${moved}\n\n[[skill:alpha]]`, commands, readBody({})), undefined, "its body is already in the message");
+  }
+});
+
+test("replaces an appendix when a fence left open before it is closed later", () => {
+  const commands = registry("alpha");
+  const expand = (text) => expandSkillReferences(text, commands, readBody({})).text;
+  for (const fence of ["```", "~~~"]) {
+    const first = expand(`[[skill:alpha]]\n${fence}\nopen`);
+    assert.match(first, / open-fence\n/);
+    assert.equal(expand(first), first);
+    assert.equal(expand(`${first}\n${fence}`), expand(`[[skill:alpha]]\n${fence}\nopen\n${fence}`));
+    assert.equal(compactSkillReferenceDisplay(`${first}\n${fence}`), `[[skill:alpha]]\n${fence}\nopen\n\nSkills loaded: \`alpha\`\n${fence}`);
+  }
+  assert.doesNotMatch(expand("[[skill:alpha]]\n```\nclosed\n```"), /open-fence/);
+});
+
+test("preserves appendices and native blocks quoted in authored code fences", () => {
+  const commands = registry("alpha", "beta");
+  const appendix = expandSkillReferences("x [[skill:alpha]]", commands, readBody({ alpha: "```\nunclosed" })).text;
+  const example = `An example:\n\n\`\`\`\`text\n${appendix}\n\n${nativeBlock("beta", "body")}\n\`\`\`\``;
+  assert.equal(compactSkillReferenceDisplay(example), example);
+  assert.equal(expandSkillReferences(example, commands, readBody({})), undefined);
+  const expanded = expandSkillReferences(`${example}\n\n[[skill:beta]]`, commands, readBody({}));
+  assert.ok(expanded.text.startsWith(`${example}\n\n[[skill:beta]]\n\n<!-- pi-skill-autocomplete:v1 -->`));
+  assert.deepEqual(expanded.loaded.map(({ name }) => name), ["beta"], "a quoted block does not count as loaded");
+  assert.equal(expandSkillReferences(expanded.text, commands, readBody({})).text, expanded.text);
+  assert.equal(compactSkillReferenceDisplay(expanded.text), `${example}\n\n[[skill:beta]]\n\nSkills loaded: \`beta\``);
+
+  const unclosed = expandSkillReferences("```\ncode\n```\n[[skill:alpha]]\n```\nopen", commands, readBody({})).text;
+  assert.equal(expandSkillReferences(unclosed, commands, readBody({})).text, unclosed, "an unclosed fence quotes nothing");
+});
+
+test("validates frames after repeated markers without rescanning the message", () => {
+  const appendix = expandSkillReferences("[[skill:alpha]]", registry("alpha"), readBody({ alpha: "é 𝌆" })).text;
+  const header = `<!-- pi-skill-autocomplete:v1 --> names=a bytes=1 sha256=${"0".repeat(64)}\n`;
+  for (const noise of ["<!-- pi-skill-autocomplete:v1 -->".repeat(100000), header.repeat(20000), "<!-- /pi-skill-autocomplete:v1 -->\n".repeat(50000)]) {
+    const started = performance.now();
+    assert.equal(compactSkillReferenceDisplay(`é${noise}\n\n${appendix}`), `é${noise}\n\n[[skill:alpha]]\n\nSkills loaded: \`alpha\``);
+    assert.ok(performance.now() - started < 2000, "validation stays linear");
+  }
+});
+
+test("skips fences inside block quotes and list items", () => {
+  for (const [open, inner] of [["> ```", "> "], ["- ```", "  "], ["1. ~~~", "   "], ["> - ```", ">   "], ["- > ```", "  > "]]) {
+    const marker = open.slice(-3);
+    const text = `${open}\n${inner}[[skill:hidden]]\n${inner}${marker}\n\n[[skill:after]]`;
+    assert.deepEqual(names(text), ["after"], open);
+    assert.deepEqual(names(`${open}\n${inner}[[skill:hidden]]\n[[skill:outside]]`), ["outside"], `${open} ends with its container`);
+  }
+  assert.deepEqual(names("- item\n\n  ```\n\n  [[skill:hidden]]\n  ```\n[[skill:after]]"), ["after"]);
+});
+
+test("limits inline code spans to their block", () => {
+  for (const separator of ["\n\n", "\n- ", "\n> ", "\n# ", "\n---\n"]) {
+    assert.deepEqual(names(`a \` b${separator}[[skill:alpha]] \``), ["alpha"], JSON.stringify(separator));
+  }
+  assert.deepEqual(names("# title `\n[[skill:alpha]] `"), ["alpha"]);
+  assert.deepEqual(names("`soft\n[[skill:hidden]]`"), []);
+  assert.deepEqual(names("> `lazy\n[[skill:hidden]]`"), []);
+  assert.deepEqual(names("- `item\n  [[skill:hidden]]`"), []);
 });

@@ -25,7 +25,8 @@ export function validateEvidence(proof, expected, now = Date.now()) {
   assert.ok(Number.isFinite(recorded) && recorded <= now + 5 * 60 * 1000 && now - recorded <= maxProofAgeMs, "tested-source evidence is missing, stale, or future-dated");
 }
 
-export async function verifySource({ repository, sha, git, api, evidence, now = Date.now() }) {
+/** Durable source identity: a single-parent commit on main that is exactly one merged PR's squash. */
+async function verifyMergedSource({ repository, sha, git, api }) {
   assert.match(repository, repositoryPattern);
   assert.match(sha, shaPattern);
   assert.match(git("show", "-s", "--format=%s", sha), titlePattern, "main commit must use a Conventional Commit title");
@@ -40,6 +41,31 @@ export async function verifySource({ repository, sha, git, api, evidence, now = 
   assert.equal(matches.length, 1, "release commit must correspond to exactly one merged PR into this repository's main");
   const pr = matches[0];
   assert.match(pr.head.sha, shaPattern);
+  return { pr, tree, parent };
+}
+
+/**
+ * Tag recovery must outlive PR CI artifacts, so it uses durable identity; a tag alone proves nothing.
+ * Published bytes are already bound by registry gitHead and SRI. A new publication additionally needs
+ * the push release run whose verify job passed for this exact commit, and fails closed once GitHub
+ * has expired that run.
+ */
+export async function verifyRecovery({ repository, sha, published, git, api }) {
+  await verifyMergedSource({ repository, sha, git, api });
+  if (published) return;
+  const { workflow_runs: runs } = await api(`repos/${repository}/actions/workflows/release.yml/runs?event=push&head_sha=${sha}&per_page=100`);
+  assert.ok(Array.isArray(runs), "GitHub workflow-runs response is malformed");
+  for (const run of runs) {
+    if (run.repository?.full_name !== repository || run.path !== ".github/workflows/release.yml" || run.event !== "push" || run.head_branch !== "main" || run.head_sha !== sha) continue;
+    const { jobs } = await api(`repos/${repository}/actions/runs/${run.id}/jobs?filter=all&per_page=100`);
+    assert.ok(Array.isArray(jobs), "GitHub workflow-jobs response is malformed");
+    if (jobs.some((job) => job.name === "verify" && job.head_sha === sha && job.status === "completed" && job.conclusion === "success")) return;
+  }
+  assert.fail("no retained push release run verified this unpublished tag; manual review is required (delete the orphan tag so a new main merge releases it)");
+}
+
+export async function verifySource({ repository, sha, git, api, evidence, now = Date.now() }) {
+  const { pr, tree, parent } = await verifyMergedSource({ repository, sha, git, api });
   const runsResponse = await api(`repos/${repository}/actions/workflows/test.yml/runs?event=pull_request&head_sha=${pr.head.sha}&per_page=100`);
   const runs = runsResponse.workflow_runs;
   assert.ok(Array.isArray(runs), "GitHub workflow-runs response is malformed");
