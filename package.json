@@ -31,7 +31,7 @@
   },
   "overrides": {
     "@earendil-works/pi-coding-agent": {
-      "minimatch": "11.0.31"
+      "minimatch": "11.0.33"
     }
   },
   "scripts": {
